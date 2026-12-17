@@ -36,7 +36,7 @@ ENV PYTHONUNBUFFERED=1 \
     SECRETS_DIR=/run/secrets \
     PORT=8000
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libsystemd0 libzstd1 \
+    && apt-get install -y --no-install-recommends ca-certificates libsystemd0 libzstd1 login.defs passwd \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data/db /run/secrets \
     && python -m pip uninstall --yes pip setuptools
