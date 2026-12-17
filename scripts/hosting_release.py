@@ -38,11 +38,17 @@ def validate(target, workflow):
     return target
 
 
-def latest():
+def latest(previous=None):
     runs = gh(f'repos/{REPO}/actions/workflows/docker-image.yml/runs?branch=main&event=push&per_page=20')['workflow_runs']
     for workflow in sorted(runs, key=lambda r:(r['run_number'], r['run_attempt']), reverse=True):
         jobs = gh(f'repos/{REPO}/actions/runs/{workflow["id"]}/attempts/{workflow["run_attempt"]}/jobs?per_page=100')['jobs']
         if not any(j['name']=='docker-build-and-push' and j['conclusion']=='success' for j in jobs):continue
+        # Verified receipts outlive GitHub artifact retention. Only skip
+        # the exact successful build, never a newer run or rerun.
+        if previous and previous.get('state')=='success' and (
+            previous['run_id'],previous['run_attempt'],previous['commit']
+        ) == (workflow['id'],workflow['run_attempt'],workflow['head_sha']):
+            return None
         artifacts = gh(f'repos/{REPO}/actions/runs/{workflow["id"]}/artifacts?per_page=100')['artifacts']
         name = f'hosting-release-{workflow["head_sha"]}-{workflow["id"]}-{workflow["run_attempt"]}'
         matches = [a for a in artifacts if a['name']==name and not a['expired']]
@@ -82,7 +88,7 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         read=lambda name:json.loads((STATE/name).read_text()) if (STATE/name).exists() else {}
         pending, previous=read('pending.json'),read('latest.json')
-        target=choose(pending,None if pending else latest(),previous)
+        target=choose(pending,None if pending else latest(previous),previous)
         if not target:return
         if not args.apply:print(json.dumps(target));return
         save_progress(STATE/'pending.json',target)

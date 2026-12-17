@@ -6,6 +6,8 @@ import time
 CLOUD='do-nyc1-k8s-1-33-1-do-1-nyc1-1752275240114'
 NS='whitewhale'
 NAME='opensensor-fief'
+READINESS={'httpGet':{'path':'/healthz','port':7000},'timeoutSeconds':3,
+           'initialDelaySeconds':2,'periodSeconds':5,'failureThreshold':3,'successThreshold':1}
 
 
 def kube(*args):
@@ -30,6 +32,9 @@ def verify(deployment,pods,image,commit):
         containers={c['name']:c for c in pod['spec']['containers']}
         statuses={c['name']:c for c in pod.get('status',{}).get('containerStatuses',[])}
         c=containers.get(NAME,{});s=statuses.get(NAME,{})
+        if any(c.get('readinessProbe',{}).get(k)!=v for k,v in READINESS.items() if k!='httpGet') or any(
+                c.get('readinessProbe',{}).get('httpGet',{}).get(k)!=v for k,v in READINESS['httpGet'].items()):
+            raise RuntimeError('Fief readiness probe does not check dependencies')
         if c.get('image')!=image or not s.get('ready') or not s.get('imageID','').endswith(image.split('@')[1]):
             raise RuntimeError('Fief actual running image differs from this build')
 
@@ -45,6 +50,7 @@ def deploy(target,directory):
     matches=[c for c in containers if c['name']==NAME]
     if len(matches)!=1:raise RuntimeError('Fief container identity changed')
     matches[0]['image']=target['image']
+    matches[0]['readinessProbe']=dict(READINESS)
     patch=[{'op':'test','path':'/metadata/resourceVersion','value':deployment['metadata']['resourceVersion']},
            {'op':'replace','path':'/spec/template','value':template}]
     kube('patch','deployment',NAME,'--type=json','-p',json.dumps(patch))

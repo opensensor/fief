@@ -1,7 +1,8 @@
+import asyncio
 from os import environ
 
 import sentry_sdk
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from redis.exceptions import RedisError
 from sentry_sdk.integrations.asgi import SentryAsgiMiddleware
@@ -11,13 +12,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from fief import __version__
 from fief.apps import api_app, auth_app, dashboard_app
-from fief.db import AsyncSession
-from fief.dependencies.db import get_main_async_session
+from fief.dependencies.db import database_unavailable
+from fief.dependencies.redis import get_redis
 from fief.errors import APIErrorCode
 from fief.lifespan import lifespan
 from fief.middlewares.x_forwarded_host import XForwardedHostMiddleware
 from fief.settings import settings
-from fief.tasks.base import redis_broker
 
 sentry_sdk.init(
     dsn=settings.sentry_dsn_server,
@@ -45,18 +45,19 @@ async def get_admin():
 
 
 @app.get("/healthz")
-async def healthz(session: AsyncSession = Depends(get_main_async_session)):
+async def healthz(request: Request):
+    # Exercise a real checkout and round trip, without the authentication retry.
     try:
-        await session.execute(select(1))
-    except SQLAlchemyError as e:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=APIErrorCode.SERVER_DATABASE_NOT_AVAILABLE,
-        ) from e
+        async with asyncio.timeout(1):
+            async with request.state.main_async_session_maker() as session:
+                await session.execute(select(1))
+    except (SQLAlchemyError, OSError) as exc:
+        raise database_unavailable() from exc
 
     try:
-        redis_broker.client.ping()
-    except RedisError as e:
+        async with asyncio.timeout(0.75):
+            await get_redis().ping()
+    except (RedisError, OSError) as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=APIErrorCode.SERVER_REDIS_NOT_AVAILABLE,
