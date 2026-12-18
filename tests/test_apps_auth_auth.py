@@ -8,6 +8,7 @@ from fastapi import status
 
 from fief.crypto.token import get_token_hash
 from fief.db import AsyncSession
+from fief.models import Client
 from fief.repositories import (
     EmailVerificationRepository,
     GrantRepository,
@@ -1559,3 +1560,51 @@ class TestAuthLogout:
             session_token_tokens["regular"][1]
         )
         assert deleted_session_token is None
+
+    @pytest.mark.parametrize(
+        "destination",
+        [
+            "https://other.example/",
+            "https://nantes.city:9443/",
+            "http://nantes.city/",
+            "mailto:contact@example.org",
+            "/relative",
+            "https://user@nantes.city/",
+        ],
+    )
+    async def test_invalid_destination_keeps_session(
+        self, destination, test_client_auth, test_data, main_session
+    ):
+        tenant = test_data["session_tokens"]["regular"].user.tenant
+        prefix = "" if tenant.default else f"/{tenant.slug}"
+        token, token_hash = session_token_tokens["regular"]
+        response = await test_client_auth.get(
+            f"{prefix}/logout",
+            params={"redirect_uri": destination},
+            cookies={settings.session_cookie_name: token},
+        )
+        assert response.status_code == 400
+        assert response.headers["X-Fief-Error"] == "invalid_request"
+        assert "location" not in response.headers
+        assert await SessionTokenRepository(main_session).get_by_token(token_hash)
+
+    async def test_registered_origin_preserves_return_path(self, test_client_auth):
+        response = await test_client_auth.get(
+            "/logout",
+            params={"redirect_uri": "https://NANTES.city:443/admin/?lang=en#home"},
+        )
+        assert response.status_code == 302
+        assert response.headers["location"] == "https://nantes.city/admin/?lang=en#home"
+
+    async def test_destination_is_scoped_to_tenant(
+        self, test_client_auth, test_data, main_session
+    ):
+        client = await main_session.get(Client, test_data["clients"]["secondary_tenant"].id)
+        client.redirect_uris = ["https://secondary.example/callback"]
+        await main_session.commit()
+        params = {"redirect_uri": "https://secondary.example/"}
+        other = await test_client_auth.get("/logout", params=params)
+        assert other.status_code == 400
+        own = await test_client_auth.get("/secondary/logout", params=params)
+        assert own.status_code == 302
+        assert own.headers["location"] == params["redirect_uri"]

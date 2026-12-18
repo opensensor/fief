@@ -42,12 +42,18 @@ class TestWellKnownOpenIDConfiguration:
         ]
         assert json["code_challenge_methods_supported"] == ["plain", "S256"]
 
-        endpoint: str = json["authorization_endpoint"]
-        parsed = urlparse(endpoint)
-        if x_forwarded_host is not None:
-            assert parsed.hostname == x_forwarded_host
-        else:
-            assert parsed.hostname == "api.fief.dev"
+        expected_host = x_forwarded_host or "api.fief.dev"
+        for field in (
+            "authorization_endpoint",
+            "token_endpoint",
+            "userinfo_endpoint",
+            "jwks_uri",
+            "registration_endpoint",
+        ):
+            endpoint = urlparse(json[field])
+            assert endpoint.scheme == test_client_auth.base_url.scheme
+            assert endpoint.netloc == expected_host
+            assert endpoint.hostname == expected_host
 
 
 @pytest.mark.asyncio

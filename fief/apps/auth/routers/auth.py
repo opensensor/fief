@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import AnyUrl
+from pydantic import HttpUrl
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
@@ -1410,9 +1410,47 @@ async def consent(
     return await form_helper.get_response()
 
 
+def _web_destination(value: str) -> urllib.parse.SplitResult | None:
+    """Normalize both sides of the origin check with the same HTTP URL parser."""
+    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    try:
+        if not urllib.parse.urlsplit(value).netloc:
+            return None
+        url = HttpUrl(value)
+    except ValueError:
+        return None
+    if url.username is not None or url.password is not None:
+        return None
+    return urllib.parse.urlsplit(str(url))
+
+
+def _logout_target(destination: str, clients: list[Client]) -> str | None:
+    requested = _web_destination(destination)
+    if requested is None:
+        return None
+    for client in clients:
+        for callback in client.redirect_uris:
+            registered = _web_destination(callback)
+            if registered is None:
+                continue
+            if (requested.scheme, requested.netloc) == (
+                registered.scheme,
+                registered.netloc,
+            ):
+                # Applications return to their home or admin page after logout,
+                # not necessarily to the OAuth callback path.
+                return registered._replace(
+                    path=requested.path,
+                    query=requested.query,
+                    fragment=requested.fragment,
+                ).geturl()
+    return None
+
+
 @router.get("/logout", name="auth:logout")
 async def logout(
-    redirect_uri: AnyUrl | None = Query(None),
+    redirect_uri: str | None = Query(None),
     session_token: SessionToken | None = Depends(get_session_token),
     session_token_repository: SessionTokenRepository = Depends(
         get_repository(SessionTokenRepository)
@@ -1426,35 +1464,22 @@ async def logout(
             tenant,
         )
 
-    # Validate redirect_uri against registered client redirect URIs
-    # to prevent open redirect attacks (CWE-601)
-    redirect_uri_str = str(redirect_uri)
-    parsed = urllib.parse.urlparse(redirect_uri_str.replace("\\", ""))
-    if parsed.scheme and parsed.netloc:
-        clients = await client_repository.list(
-            select(Client).where(Client.tenant_id == tenant.id)
+    clients = await client_repository.list(
+        select(Client).where(Client.tenant_id == tenant.id)
+    )
+    target = _logout_target(redirect_uri, clients)
+    if target is None:
+        raise LogoutException(
+            LogoutError.get_invalid_request(
+                _("redirect_uri is not allowed for this tenant")
+            ),
+            tenant,
         )
-        allowed_origins = set()
-        for client in clients:
-            for uri in client.redirect_uris:
-                client_parsed = urllib.parse.urlparse(uri)
-                if client_parsed.scheme and client_parsed.netloc:
-                    allowed_origins.add(
-                        f"{client_parsed.scheme}://{client_parsed.netloc}"
-                    )
-        redirect_origin = f"{parsed.scheme}://{parsed.netloc}"
-        if redirect_origin not in allowed_origins:
-            raise LogoutException(
-                LogoutError.get_invalid_request(
-                    _("redirect_uri is not allowed for this tenant")
-                ),
-                tenant,
-            )
 
     if session_token is not None:
         await session_token_repository.delete(session_token)
 
-    response = RedirectResponse(redirect_uri_str, status_code=status.HTTP_302_FOUND)
+    response = RedirectResponse(target, status_code=status.HTTP_302_FOUND)
 
     response.delete_cookie(
         settings.session_cookie_name,
