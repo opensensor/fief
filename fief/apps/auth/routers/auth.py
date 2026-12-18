@@ -1,12 +1,16 @@
 import asyncio
 import hashlib
+import secrets
 import time
 import urllib.parse
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import AnyUrl
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from fief.apps.auth.forms.auth import ConsentForm, LoginForm
@@ -39,6 +43,7 @@ from fief.dependencies.client_ip import ClientIpInfo, get_client_ip_info
 from fief.dependencies.logger import get_audit_logger
 from fief.dependencies.login_hint import LoginHint, get_login_hint
 from fief.dependencies.oauth_provider import get_oauth_providers
+from fief.dependencies.redis import get_redis
 from fief.dependencies.repositories import get_repository
 from fief.dependencies.security import (
     get_account_lockout_service,
@@ -482,6 +487,7 @@ async def verify_email_request(
     user: User = Depends(get_user_from_session_token_or_login),
     user_manager: UserManager = Depends(get_user_manager),
     tenant: Tenant = Depends(get_current_tenant),
+    redis: Redis = Depends(get_redis),
 ):
     if user.email_verified:
         if login_session is not None:
@@ -496,7 +502,37 @@ async def verify_email_request(
             )
         return response
 
-    await user_manager.request_verify_email(user, user.email, request=request)
+    # The registration redirect and resend link can race across web workers.
+    # Claim before rotating the code, otherwise a duplicate invalidates the
+    # message already in flight. Scope this to the current address and user.
+    address = hashlib.sha256(user.email.encode()).hexdigest()
+    key = f"fief:verify-request:{user.id}:{address}"
+    token = secrets.token_hex(16)
+    try:
+        claimed = await redis.set(
+            key, token, nx=True, ex=min(60, settings.email_verification_lifetime_seconds)
+        )
+    except RedisError as exc:
+        # Without the shared claim we cannot safely rotate a pending code.
+        raise HTTPException(
+            status_code=503,
+            detail="Verification temporarily unavailable",
+            headers={"Retry-After": "5"},
+        ) from exc
+    if claimed:
+        try:
+            await user_manager.request_verify_email(user, user.email, request=request)
+        except Exception:
+            # Let a failed enqueue retry immediately. Never clear a newer claim
+            # if our TTL elapsed while waiting for the database or broker.
+            with suppress(RedisError):
+                async with redis.pipeline() as pipe:
+                    await pipe.watch(key)
+                    if await pipe.get(key) == token.encode():
+                        pipe.multi()
+                        pipe.delete(key)
+                        await pipe.execute()
+            raise
 
     return RedirectResponse(
         tenant.url_path_for(request, "auth:verify_email"),

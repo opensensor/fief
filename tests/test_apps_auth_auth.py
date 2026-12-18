@@ -788,6 +788,7 @@ class TestAuthVerifyEmailRequest:
         test_client_auth: httpx.AsyncClient,
         test_data: TestData,
         main_session: AsyncSession,
+        send_task_mock: MagicMock,
     ):
         user = test_data["users"]["not_verified_email"]
         tenant = user.tenant
@@ -803,6 +804,9 @@ class TestAuthVerifyEmailRequest:
         )
         assert response.status_code == status.HTTP_302_FOUND
 
+        first = send_task_mock.call_args
+        send_task_mock.reset_mock()
+
         # Second request
         response = await test_client_auth.get(
             f"{path_prefix}/verify-request", cookies=cookies
@@ -811,6 +815,8 @@ class TestAuthVerifyEmailRequest:
 
         email_verification_repository = EmailVerificationRepository(main_session)
         email_verifications = await email_verification_repository.get_by_user(user.id)
+        send_task_mock.assert_not_called()
+        assert str(email_verifications[0].id) == first.args[1]
         assert len(email_verifications) == 1
 
 

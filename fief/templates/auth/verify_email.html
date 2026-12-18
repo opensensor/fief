@@ -39,6 +39,7 @@
 >
   <div class="space-y-4">
     <p class="text-justify text-sm">{{ _("To complete the email verification process, please check your email for the verification code. Enter the code below to verify your email address.") }}</p>
+    <p class="text-sm">{{ _("Please wait 60 seconds before requesting another code. During that time, use the code already sent.") }}</p>
     {{ verify_email.form(form, code_length) }}
   </div>
   <div class="flex items-center justify-between mt-6">

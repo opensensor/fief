@@ -31,6 +31,7 @@ async def test_resend_email_can_complete_verification(
     main_session_manager,
     test_data,
     send_task_mock,
+    fake_redis,
 ):
     user = test_data["users"]["not_verified_email"]
     prefix = "" if user.tenant.default else f"/{user.tenant.slug}"
@@ -44,6 +45,13 @@ async def test_resend_email_can_complete_verification(
         )
         assert response.status_code == 302
         queued.append(send_task_mock.call_args.args[1:])
+        if len(queued) == 1:
+            # Model an intentional resend after the short duplicate window.
+            keys = await fake_redis.keys("fief:verify-request:*")
+            assert len(keys) == 1
+            assert 0 < await fake_redis.ttl(keys[0]) <= 60
+            await fake_redis.delete(keys[0])
+    assert queued[0] != queued[1]
 
     provider = MagicMock(spec=EmailProvider)
     task = OnEmailVerificationRequestedTask(main_session_manager, provider)
@@ -175,3 +183,29 @@ async def test_welcome_email_without_pending_request_can_complete_verification(
     verified = await UserRepository(main_session).get_by_id(user.id)
     assert verified.email_verified
     assert await EmailVerificationRepository(main_session).get_by_user(user.id) == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_and_failed_enqueue(fake_redis, test_data):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fief.apps.auth.routers.auth import verify_email_request
+
+    user = test_data["users"]["not_verified_email"]
+    manager = AsyncMock()
+    tenant = MagicMock()
+    tenant.url_path_for.return_value = "/verify"
+
+    async def request():
+        return await verify_email_request(
+            MagicMock(), None, user, manager, tenant, fake_redis
+        )
+
+    manager.request_verify_email.side_effect = RuntimeError("broker unavailable")
+    with pytest.raises(RuntimeError):
+        await request()
+    manager.request_verify_email.reset_mock(side_effect=True)
+    results = await asyncio.gather(*(request() for _ in range(8)))
+    assert all(result.status_code == 302 for result in results)
+    manager.request_verify_email.assert_awaited_once()
