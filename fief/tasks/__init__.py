@@ -1,6 +1,7 @@
 from fief.tasks.audit_log import write_audit_log
 from fief.tasks.base import SendTask, send_task
 from fief.tasks.cleanup import cleanup
+from fief.tasks.delivery import monitor_delivery
 from fief.tasks.email_verification import on_email_verification_requested
 from fief.tasks.forgot_password import on_after_forgot_password
 from fief.tasks.heartbeat import heartbeat
@@ -14,6 +15,7 @@ __all__ = [
     "send_task",
     "SendTask",
     "cleanup",
+    "monitor_delivery",
     "heartbeat",
     "on_after_forgot_password",
     "on_after_register",

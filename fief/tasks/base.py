@@ -92,7 +92,19 @@ class TaskBase:
         with asyncio.Runner() as runner:
             BabelMiddleware(app=None, **get_babel_middleware_kwargs())
             logger.info("Start task", task=self.__name__)
-            result = runner.run(self.run(*args, **kwargs))
+            try:
+                result = runner.run(self.run(*args, **kwargs))
+            except Exception as exc:
+                if self.__name__ in {
+                    "on_after_register",
+                    "on_after_forgot_password",
+                    "on_email_verification_requested",
+                    "on_mfa_state_changed",
+                }:
+                    from fief.tasks.delivery import report_failure
+
+                    report_failure(self.__name__, type(exc).__name__)
+                raise
             logger.info("Done task", task=self.__name__)
             return result
 

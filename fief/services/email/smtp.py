@@ -9,6 +9,9 @@ from fief.services.email.base import (
     format_address,
 )
 
+MAILJET_HOST = "in-v3.mailjet.com"
+MAILJET_TAG = "opensensor-fief-v1"
+
 
 class SMTP(EmailProvider):
     DOMAIN_AUTHENTICATION = False
@@ -41,6 +44,8 @@ class SMTP(EmailProvider):
 
         try:
             message = EmailMessage()
+            if self.host == MAILJET_HOST:
+                message["X-MJ-CustomID"] = MAILJET_TAG
             message["Subject"] = subject
             message["From"] = format_address(from_email, from_name)
             message["To"] = format_address(to_email, to_name)
