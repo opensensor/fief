@@ -15,7 +15,6 @@ emissions.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Any
 from unittest.mock import MagicMock
@@ -36,13 +35,8 @@ from fief.settings import settings
 # ---------------------------------------------------------------------------
 
 
-def _hibp_pair(password: str) -> tuple[str, str]:
-    """Return ``(prefix5, suffix35)`` for a password's SHA-1 (uppercase)."""
-
-    sha1 = hashlib.sha1(password.encode("utf-8")).hexdigest().upper()
-    return sha1[:5], sha1[5:]
-
-
+# Fixed range API vectors keep expected requests independent of the
+# implementation. All fixtures are synthetic and HTTP is mocked.
 def _hibp_body(suffix_counts: dict[str, int]) -> str:
     """Render a fake HIBP range body of ``SUFFIX:COUNT`` lines."""
 
@@ -99,7 +93,7 @@ async def test_password_sighted_above_threshold_returns_true(
     audit_logger: MagicMock,
 ) -> None:
     password = "Password1"  # noqa: S105 — test fixture, not a credential
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "70CCD", "9007338D6D81DD3B6271621B9CF9A97EA00"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(
             200, text=_hibp_body({suffix: 999, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": 1}),
@@ -107,6 +101,16 @@ async def test_password_sighted_above_threshold_returns_true(
     )
 
     assert await checker.is_breached(password, tenant=None) is True
+
+    request = respx_mock.calls.last.request
+    assert request.method == "GET"
+    assert str(request.url) == f"{settings.breached_password_api_url}/{prefix}"
+    assert request.content == b""
+    assert request.headers["Add-Padding"] == "true"
+    assert all(
+        password not in value and suffix not in value
+        for value in request.headers.values()
+    )
 
     # No fail-open audit on the happy path.
     failed_open_calls = [
@@ -128,7 +132,7 @@ async def test_password_sighted_below_threshold_returns_false(
     """With a tenant threshold of 100 and HIBP count=50, 50 < 100 → False."""
 
     password = "lukewarm-password"
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "2CD3B", "627299C069409DE09A3535FDC374DD1C24E"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(200, text=_hibp_body({suffix: 50})),
     )
@@ -145,7 +149,7 @@ async def test_password_not_in_returned_suffixes_returns_false(
     checker: BreachedPasswordChecker,
 ) -> None:
     password = "novel-passphrase"
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "F7B00", "5A042FDB73C5736D9514CE9A629A062AB6A"
     # Body contains a different suffix → our suffix is absent → count=0
     other_suffix = "F" * 35
     if other_suffix == suffix:
@@ -168,7 +172,7 @@ async def test_cache_hit_avoids_second_http_call(
     checker: BreachedPasswordChecker,
 ) -> None:
     password = "test-cache-hit"
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "DBFE8", "22DD5B9575090DD32536E92896DB4A1A221"
     route = respx_mock.get(
         f"{settings.breached_password_api_url}/{prefix}"
     ).mock(return_value=httpx.Response(200, text=_hibp_body({suffix: 1})))
@@ -187,7 +191,7 @@ async def test_cache_miss_writes_with_ttl(
     fake_redis: fakeredis.aioredis.FakeRedis,
 ) -> None:
     password = "test-ttl"
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "79709", "897F8876F0CAB589AB8558AF9364A0A09E0"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(200, text=_hibp_body({suffix: 7})),
     )
@@ -228,7 +232,7 @@ async def test_hibp_timeout_fails_open_with_audit(
     audit_logger: MagicMock,
 ) -> None:
     password = "timeout-password"
-    prefix, _ = _hibp_pair(password)
+    prefix = "45F15"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         side_effect=httpx.TimeoutException("simulated timeout"),
     )
@@ -244,7 +248,7 @@ async def test_hibp_5xx_fails_open_with_audit(
     audit_logger: MagicMock,
 ) -> None:
     password = "fivexx-password"
-    prefix, _ = _hibp_pair(password)
+    prefix = "CDC14"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(503, text="upstream down"),
     )
@@ -260,7 +264,7 @@ async def test_hibp_429_fails_open_with_audit(
     audit_logger: MagicMock,
 ) -> None:
     password = "ratelimited-password"
-    prefix, _ = _hibp_pair(password)
+    prefix = "DBDEF"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(429, text="slow down"),
     )
@@ -279,7 +283,7 @@ async def test_hibp_malformed_body_fails_open_with_audit(
     audit_logger: MagicMock,
 ) -> None:
     password = "malformed-password"
-    prefix, _ = _hibp_pair(password)
+    prefix = "1FE0E"
     respx_mock.get(f"{settings.breached_password_api_url}/{prefix}").mock(
         return_value=httpx.Response(
             200,
@@ -334,7 +338,7 @@ async def test_padding_rows_filtered_from_cache(
     Redis memory and pollute the cache view."""
 
     password = "test-padding"
-    prefix, suffix = _hibp_pair(password)
+    prefix, suffix = "8C783", "EF4714110D5AF6DFB573B958761419D8FD4"
 
     # 1 real row + several padding rows (count=0).
     body = {
