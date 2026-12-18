@@ -1,5 +1,5 @@
 from pydantic import UUID4
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from fief.models import User
 from fief.repositories.base import BaseRepository, UUIDRepositoryMixin
@@ -7,6 +7,26 @@ from fief.repositories.base import BaseRepository, UUIDRepositoryMixin
 
 class UserRepository(BaseRepository[User], UUIDRepositoryMixin[User]):
     model = User
+
+    async def replace_password(
+        self, user: User, previous: str, replacement: str
+    ) -> bool:
+        # A reset must lose a race with another reset or a password change.
+        statement = (
+            update(User)
+            .where(
+                User.id == user.id,
+                User.tenant_id == user.tenant_id,
+                User.is_active.is_(True),
+                User.hashed_password == previous,
+            )
+            .values(hashed_password=replacement)
+            .returning(User.id)
+        )
+        result = await self.session.execute(statement)
+        changed = result.scalar_one_or_none() is not None
+        await self.session.commit()
+        return changed
 
     async def list_by_ids(self, ids: list[UUID4]) -> list[User]:
         statement = select(User).where(User.id.in_(ids))

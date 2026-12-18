@@ -35,7 +35,18 @@ class EmailTemplateLoader:
                 self.templates_map[type] = template
 
     def __call__(self, name: str) -> str:
-        return self.templates_map[name].content
+        content = self.templates_map[name].content
+        if name == EmailTemplateType.FORGOT_PASSWORD:
+            # Existing installations keep a copy of the original template in
+            # the database. Correct only its two legacy time statements.
+            content = content.replace(
+                "This link is only valid for 1 hour.",
+                "This link is only valid for 30 minutes.",
+            ).replace(
+                "This password reset link is only valid for the next hour.",
+                "This password reset link is only valid for 30 minutes.",
+            )
+        return content
 
 
 class EmailTemplateRenderer:

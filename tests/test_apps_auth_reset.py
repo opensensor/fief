@@ -1,4 +1,7 @@
+import json
+import time
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -7,7 +10,7 @@ from jwcrypto import jwt
 
 from fief.crypto.password import password_helper
 from fief.models import User
-from fief.services.user_manager import RESET_PASSWORD_TOKEN_AUDIENCE
+from fief.services.user_manager import RESET_PASSWORD_TOKEN_AUDIENCE, RESET_TOKEN_TYPE
 from fief.settings import settings
 from fief.tasks import on_after_forgot_password
 from tests.data import TestData
@@ -16,13 +19,20 @@ from tests.types import TenantParams
 
 
 def generate_jwt(user: User) -> str:
+    now = int(time.time())
     claims = {
+        "iat": now,
+        "exp": now + 1800,
+        "iss": user.tenant.get_host(),
         "sub": str(user.id),
         "password_fgpt": password_helper.hash(user.hashed_password),
         "aud": RESET_PASSWORD_TOKEN_AUDIENCE,
     }
     signing_key = user.tenant.get_sign_jwk()
-    token = jwt.JWT(header={"alg": "RS256", "kid": signing_key["kid"]}, claims=claims)
+    token = jwt.JWT(
+        header={"typ": RESET_TOKEN_TYPE, "alg": "RS256", "kid": signing_key["kid"]},
+        claims=claims,
+    )
     token.make_signed_token(signing_key)
 
     return token.serialize()
@@ -99,6 +109,25 @@ class TestPostForgotPassword:
             None,
         )
 
+        url = send_task_mock.call_args.args[2]
+        token = parse_qs(urlparse(url).query)["token"][0]
+        verified = jwt.JWT(jwt=token, key=user.tenant.get_sign_jwk(), algs=["RS256"])
+        claims = json.loads(verified.claims)
+        assert claims["exp"] - claims["iat"] == 1800
+        assert claims["iss"] == user.tenant.get_host()
+        assert json.loads(verified.header)["typ"] == RESET_TOKEN_TYPE
+        assert (await test_client_auth_csrf.get(url)).status_code == 200
+        data = {
+            "password": "newherminetincture",
+            "token": token,
+            "csrf_token": csrf_token,
+        }
+        reset = await test_client_auth_csrf.post("/reset", data=data)
+        assert reset.status_code == 302
+        replay = await test_client_auth_csrf.post("/reset", data=data)
+        assert replay.status_code == 400
+        assert replay.headers["X-Fief-Error"] == "invalid_token"
+
 
 @pytest.mark.asyncio
 class TestGetResetPassword:
@@ -116,7 +145,8 @@ class TestGetResetPassword:
         self, tenant_params: TenantParams, test_client_auth: httpx.AsyncClient
     ):
         response = await test_client_auth.get(
-            f"{tenant_params.path_prefix}/reset", params={"token": "TOKEN"}
+            f"{tenant_params.path_prefix}/reset",
+            params={"token": generate_jwt(tenant_params.user)},
         )
 
         assert response.status_code == status.HTTP_200_OK

@@ -168,8 +168,15 @@ async def reset_password(
             return await form_helper.get_error_response(
                 _("The reset password token is missing."), "missing_token", fatal=True
             )
-        else:
-            form.token.data = token
+        try:
+            user_manager.read_reset_token(token, tenant)
+        except InvalidResetPasswordTokenError:
+            return await form_helper.get_error_response(
+                _("The reset password token is invalid or expired."),
+                "invalid_token",
+                fatal=True,
+            )
+        form.token.data = token
 
     if await form_helper.is_submitted_and_valid() and hx_trigger is None:
         try:

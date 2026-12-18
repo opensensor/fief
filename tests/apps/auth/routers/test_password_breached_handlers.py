@@ -22,6 +22,8 @@ a regular ``invalid_password`` shape, i.e. handlers must NOT collapse all
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import pytest
 from fastapi import status
@@ -32,19 +34,26 @@ from fief.crypto.password import password_helper
 from fief.dependencies.security import get_breached_password_checker
 from fief.errors import APIErrorCode
 from fief.models import User
-from fief.services.user_manager import RESET_PASSWORD_TOKEN_AUDIENCE
+from fief.services.user_manager import RESET_PASSWORD_TOKEN_AUDIENCE, RESET_TOKEN_TYPE
 from fief.settings import settings
 from tests.data import TestData, session_token_tokens
 
 
 def _generate_reset_jwt(user: User) -> str:
+    now = int(time.time())
     claims = {
+        "iat": now,
+        "exp": now + 1800,
+        "iss": user.tenant.get_host(),
         "sub": str(user.id),
         "password_fgpt": password_helper.hash(user.hashed_password),
         "aud": RESET_PASSWORD_TOKEN_AUDIENCE,
     }
     signing_key = user.tenant.get_sign_jwk()
-    token = jwt.JWT(header={"alg": "RS256", "kid": signing_key["kid"]}, claims=claims)
+    token = jwt.JWT(
+        header={"typ": RESET_TOKEN_TYPE, "alg": "RS256", "kid": signing_key["kid"]},
+        claims=claims,
+    )
     token.make_signed_token(signing_key)
     return token.serialize()
 

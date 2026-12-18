@@ -1,4 +1,4 @@
-import json
+import time
 import uuid
 
 from fastapi import Request
@@ -8,6 +8,7 @@ from pydantic import UUID4
 
 from fief import schemas
 from fief.crypto.password import PasswordHelper
+from fief.crypto.signed_claims import read_signed_claims
 from fief.crypto.verify_code import generate_verify_code, get_verify_code_hash
 from fief.dependencies.webhooks import TriggerWebhooks
 from fief.locale import gettext_lazy as _
@@ -43,6 +44,8 @@ from fief.tasks import (
 )
 
 RESET_PASSWORD_TOKEN_AUDIENCE = "fief:reset"
+RESET_TOKEN_LIFETIME = 30 * 60
+RESET_TOKEN_TYPE = "fief-reset+jwt"
 
 
 class UserManagerError(Exception):
@@ -256,18 +259,42 @@ class UserManager:
         if not user.is_active:
             raise UserInactiveError()
 
+        now = int(time.time())
         claims = {
+            "iat": now,
+            "exp": now + RESET_TOKEN_LIFETIME,
+            "iss": user.tenant.get_host(),
             "sub": str(user.id),
             "password_fgpt": self.password_helper.hash(user.hashed_password),
             "aud": RESET_PASSWORD_TOKEN_AUDIENCE,
         }
         signing_key = user.tenant.get_sign_jwk()
         token = jwt.JWT(
-            header={"alg": "RS256", "kid": signing_key["kid"]}, claims=claims
+            header={"alg": "RS256", "kid": signing_key["kid"], "typ": RESET_TOKEN_TYPE},
+            claims=claims,
         )
         token.make_signed_token(signing_key)
 
         await self.on_after_forgot_password(user, token.serialize(), request=request)
+
+    @staticmethod
+    def read_reset_token(token: str, tenant: Tenant) -> tuple[uuid.UUID, str]:
+        try:
+            claims = read_signed_claims(
+                token,
+                tenant.get_sign_jwk(),
+                tenant.get_host(),
+                purpose=RESET_TOKEN_TYPE,
+                max_age=RESET_TOKEN_LIFETIME,
+            )
+            fingerprint = claims.get("password_fgpt")
+            if claims.get("aud") != RESET_PASSWORD_TOKEN_AUDIENCE or not isinstance(
+                fingerprint, str
+            ):
+                raise InvalidResetPasswordTokenError()
+            return uuid.UUID(claims["sub"]), fingerprint
+        except ValueError as exc:
+            raise InvalidResetPasswordTokenError() from exc
 
     async def reset_password(
         self,
@@ -277,33 +304,7 @@ class UserManager:
         *,
         request: Request | None = None,
     ) -> User:
-        try:
-            decoded_token = jwt.JWT(
-                jwt=token,
-                algs=["RS256"],
-                key=tenant.get_sign_jwk(),
-                check_claims={"aud": RESET_PASSWORD_TOKEN_AUDIENCE},
-            )
-            claims = json.loads(decoded_token.claims)
-        except (
-            ValueError,
-            jwt.JWTExpired,
-            jwt.JWTMissingClaim,
-            jwt.JWTInvalidClaimValue,
-        ) as e:
-            raise InvalidResetPasswordTokenError() from e
-
-        try:
-            user_id = claims["sub"]
-            password_fingerprint = claims["password_fgpt"]
-        except KeyError as e:
-            raise InvalidResetPasswordTokenError() from e
-
-        try:
-            parsed_id = uuid.UUID(user_id)
-        except ValueError as e:
-            raise InvalidResetPasswordTokenError() from e
-
+        parsed_id, password_fingerprint = self.read_reset_token(token, tenant)
         user = await self.get(parsed_id, tenant.id)
 
         valid_password_fingerprint, _ = self.password_helper.verify_and_update(
@@ -315,8 +316,13 @@ class UserManager:
         if not user.is_active:
             raise UserInactiveError()
 
-        user = await self.set_user_attributes(user, password=password, tenant=tenant)
-        await self.user_repository.update(user)
+        previous_hash = user.hashed_password
+        await self.validate_password(password, user, tenant=tenant)
+        replacement = self.password_helper.hash(password)
+        if not await self.user_repository.replace_password(
+            user, previous_hash, replacement
+        ):
+            raise InvalidResetPasswordTokenError()
 
         await self.on_after_reset_password(user, request=request)
 

@@ -46,6 +46,7 @@ from fief.models import (
     UserRole,
 )
 from fief.repositories import (
+    ClientRepository,
     EmailVerificationRepository,
     OAuthAccountRepository,
     UserPermissionRepository,
@@ -101,6 +102,7 @@ def current_user(
 ):
     async def _current_user(
         token: str | None = Depends(scheme),
+        clients: ClientRepository = Depends(get_repository(ClientRepository)),
         tenant: Tenant = Depends(get_current_tenant),
         user_manager: UserManager = Depends(get_user_manager),
     ) -> User | None:
@@ -110,7 +112,12 @@ def current_user(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
         try:
-            claims = read_access_token(tenant.get_sign_jwk(), token)
+            claims = read_access_token(tenant.get_sign_jwk(), token, tenant.get_host())
+            if (
+                await clients.get_by_client_id_and_tenant(claims["azp"], tenant.id)
+                is None
+            ):
+                raise InvalidAccessToken()
             user_id = uuid.UUID(claims["sub"])
             acr_claim = ACR(claims["acr"])
             user = await user_manager.get(user_id, tenant.id)

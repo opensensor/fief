@@ -1,10 +1,9 @@
-import json
 from datetime import UTC, datetime
 from typing import Any
 
 from jwcrypto import jwk, jwt
-from jwcrypto.common import JWException
 
+from fief.crypto.signed_claims import read_signed_claims
 from fief.models import Client, User
 from fief.services.acr import ACR
 
@@ -40,15 +39,28 @@ def generate_access_token(
         "permissions": permissions,
     }
 
-    token = jwt.JWT(header={"alg": "RS256", "kid": key["kid"]}, claims=claims)
+    token = jwt.JWT(
+        header={"typ": "at+jwt", "alg": "RS256", "kid": key["kid"]}, claims=claims
+    )
     token.make_signed_token(key)
 
     return token.serialize()
 
 
-def read_access_token(key: jwk.JWK, token: str) -> dict[str, Any]:
+def read_access_token(key: jwk.JWK, token: str, issuer: str) -> dict[str, Any]:
     try:
-        decoded_jwt = jwt.JWT(jwt=token, key=key)
-        return json.loads(decoded_jwt.claims)
-    except JWException as e:
-        raise InvalidAccessToken() from e
+        claims = read_signed_claims(token, key, issuer, purpose="at+jwt")
+    except ValueError as exc:
+        raise InvalidAccessToken() from exc
+    client_id = claims.get("azp")
+    if (
+        not isinstance(client_id, str)
+        or not client_id
+        or claims.get("aud") != [client_id]
+    ):
+        raise InvalidAccessToken()
+    if not isinstance(claims.get("scope"), str) or not isinstance(
+        claims.get("permissions"), list
+    ):
+        raise InvalidAccessToken()
+    return claims
